@@ -1,0 +1,16 @@
+#+TITLE: wkb-org-tracked
+
+Word .docx <-> org round-trip with tracked changes as CriticMarkup (a port of org-tracked-docx).
+
+A package for [[https://github.com/lf-araujo/wkbenchless][wkbenchless]]. Install it from the editor with
+=M-x package-install= (or =wkbenchless ctl package-install wkb-org-tracked=).
+It requires: wkb-export (installed with it).
+
+* What it does
+Word =.docx= <-> org round-trip with tracked changes as CriticMarkup, via pandoc
+(a port of org-tracked-docx). Link a buffer with =#+OTD_DOCX: path.docx=, then
+=otd-import= and =otd-export=. Needs =pandoc= on PATH.
+
+=src/zippy= is a vendored copy of treeform/zippy with one patch (write a classic
+non-ZIP64 archive when it fits; pandoc cannot re-import ZIP64 docx), offered
+upstream as treeform/zippy#3.

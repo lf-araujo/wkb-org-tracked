@@ -1,0 +1,8 @@
+{
+  "name": "wkb-org-tracked",
+  "version": "0.1.0",
+  "description": "Word .docx <-> org round-trip with tracked changes as CriticMarkup (a port of org-tracked-docx)",
+  "kind": "native",
+  "entry": "org_tracked.nim",
+  "requires": ["wkb-export"]
+}
