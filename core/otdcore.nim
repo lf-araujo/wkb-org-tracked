@@ -11,7 +11,8 @@
 ## (`mergeContent`) is pure text.
 
 import std/[osproc, os, strutils, times, tables, sequtils, sets, base64, algorithm]
-import zippy/ziparchives   # vendored pure-Nim zip: embed the .org into the docx
+import zippy/ziparchives   # vendored pure-Nim zip: read the docx
+import ./plainzip          # write it as a plain zip (pandoc cannot read ZIP64)
 
 proc isWsC*(c: char): bool = c in {' ', '\t', '\n', '\r'}
 
@@ -323,7 +324,7 @@ proc drawRuleRows*(docx: string): bool =
   pkg.del("[Content_Types].xml")             # zippy: last inserted = first entry
   pkg["[Content_Types].xml"] = ct
   try:
-    writeFile(docxAbs, createZipArchive(pkg))
+    writeFile(docxAbs, createPlainZip(pkg))
     true
   except CatchableError: false
 
@@ -1254,7 +1255,7 @@ proc embedOrgSource*(docx, orgContent: string): bool =
     entries.del("[Content_Types].xml")
     entries["[Content_Types].xml"] = ct
 
-    writeFile(docxAbs, createZipArchive(entries))
+    writeFile(docxAbs, createPlainZip(entries))
     result = true
   except CatchableError:
     result = false
@@ -1324,7 +1325,7 @@ proc propagateSectionChrome*(docx: string): bool =
       let ct = entries["[Content_Types].xml"]
       entries.del("[Content_Types].xml")
       entries["[Content_Types].xml"] = ct
-    writeFile(docxAbs, createZipArchive(entries))
+    writeFile(docxAbs, createPlainZip(entries))
     result = true
   except CatchableError:
     result = false
@@ -1497,7 +1498,7 @@ proc resolveDoneComments*(docx: string; doneIds: seq[int]): bool =
   pkg.del("[Content_Types].xml")
   pkg["[Content_Types].xml"] = ct
   try:
-    writeFile(docxAbs, createZipArchive(pkg))
+    writeFile(docxAbs, createPlainZip(pkg))
     true
   except CatchableError: false
 
