@@ -1403,6 +1403,251 @@ proc extractOrgSource*(docx: string): string =
         return cdataUnescape(content[payStart ..< e-3]).replace("\r\n", "\n").replace("\r", "\n")
   extractOrgSourceProperty(docx)   # customXml stripped by Word? try docProps.
 
+# ---- embedded reference files (bibliographies, CSL) ---------------------------
+# The org's citations need its .bib files (every #+bibliography: -- a paper may
+# list several) and its CSL style to render and to merge: on another machine,
+# or in a folder that is not the org's own, the paths in the headers resolve to
+# nothing. They travel inside the docx next to the org, the same two ways: a
+# customXml part, and chunked docProps/custom.xml properties for when Word or
+# OneDrive strips customXml on save.
+
+const
+  cxRefsItem  = "item-otd-refs.xml"
+  cxRefsProps = "itemProps-otd-refs.xml"
+  cxRefsNs    = "urn:org-tracked-docx:references"
+  cxRefsProp  = "OrgTrackedRefs"
+
+type RefFile* = tuple[kind, path, name, content: string]
+  ## kind: "bib" or "csl"; path: as the org header wrote it ("" for one found
+  ## otherwise, e.g. a sibling .bib); name: a file name unique in the docx
+
+proc refPathsOf*(org, baseDir: string): seq[tuple[kind, path, resolved: string]] =
+  ## The reference files an org names: every #+bibliography: header and the
+  ## csl: of #+PANDOC_OPTIONS:, as written and resolved against baseDir.
+  for ln in org.splitLines():
+    let t = ln.strip
+    let low = t.toLowerAscii
+    var kind, p: string
+    if low.startsWith("#+bibliography:"):
+      (kind, p) = ("bib", t[t.find(':') + 1 .. ^1].strip)
+    elif low.startsWith("#+pandoc_options:"):
+      let v = t[t.find(':') + 1 .. ^1].strip
+      if v.toLowerAscii.startsWith("csl:"): (kind, p) = ("csl", v[4 .. ^1].strip)
+    if p.len == 0: continue
+    let e = expandTilde(p)
+    let r = if isAbsolute(e): e else: baseDir / e
+    if not result.anyIt(it.resolved == r): result.add (kind, p, r)
+
+proc refsPayload(files: seq[RefFile]): string =
+  result = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" &
+           "<orgTrackedRefs xmlns=\"" & cxRefsNs & "\">"
+  for f in files:
+    result.add "<file kind=\"" & f.kind & "\" name=\"" & f.name & "\" path=\"" &
+      f.path.multiReplace(("&", "&amp;"), ("\"", "&quot;"), ("<", "&lt;")) & "\">" &
+      cdataEscape(f.content) & "</file>"
+  result.add "</orgTrackedRefs>\n"
+
+proc parseRefsPayload(x: string): seq[RefFile] =
+  proc attr(tag, name: string): string =
+    let a = tag.find(name & "=\"")
+    if a < 0: return ""
+    let b = tag.find('"', a + name.len + 2)
+    if b < 0: return ""
+    tag[a + name.len + 2 ..< b].multiReplace(("&quot;", "\""), ("&lt;", "<"), ("&amp;", "&"))
+  var i = 0
+  while true:
+    let s = x.find("<file ", i)
+    if s < 0: break
+    let te = x.find('>', s)
+    let e = x.find("</file>", te)
+    if te < 0 or e < 0: break
+    var body = x[te + 1 ..< e]
+    if body.startsWith("<![CDATA[") and body.endsWith("]]>"):
+      body = cdataUnescape(body[9 ..< body.len - 3])
+    let tag = x[s .. te]
+    result.add (attr(tag, "kind"), attr(tag, "path"), attr(tag, "name"),
+                body.replace("\r\n", "\n"))
+    i = e + 7
+
+proc embedReferenceFiles*(docx: string; refs: seq[tuple[kind, path, resolved: string]]): bool =
+  ## Embed the reference files (those that exist) inside DOCX: a customXml
+  ## part plus the docProps fallback. Call after embedOrgSource. Returns true
+  ## when at least one was embedded.
+  let docxAbs = absolutePath(docx)
+  if not fileExists(docxAbs): return false
+  var files: seq[RefFile]
+  var used: seq[string]
+  for r in refs:
+    if not fileExists(r.resolved): continue
+    var name = r.resolved.extractFilename
+    var k = 2
+    while name in used:
+      name = $k & "-" & r.resolved.extractFilename
+      inc k
+    used.add name
+    try: files.add (r.kind, r.path, name, readFile(r.resolved))
+    except IOError: discard
+  if files.len == 0: return false
+  try:
+    var entries: OrderedTable[string, string]
+    block:
+      let reader = openZipArchive(docxAbs)
+      defer: reader.close()
+      for path in reader.walkFiles: entries[path] = reader.extractFile(path)
+    if "[Content_Types].xml" notin entries or
+       "word/_rels/document.xml.rels" notin entries: return false
+    let payload = refsPayload(files)
+    entries["customXml/" & cxRefsItem] = payload
+    entries["customXml/" & cxRefsProps] =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" &
+      "<ds:datastoreItem ds:itemID=\"{6F1C1E2A-0B5D-4C9E-9A7E-3D2B8C4F1A02}\"" &
+      " xmlns:ds=\"http://schemas.openxmlformats.org/officeDocument/2006/customXml\">" &
+      "<ds:schemaRefs><ds:schemaRef ds:uri=\"" & cxRefsNs & "\"/></ds:schemaRefs>" &
+      "</ds:datastoreItem>\n"
+    entries["customXml/_rels/" & cxRefsItem & ".rels"] =
+      "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" &
+      "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" &
+      "<Relationship Id=\"rId1\"" &
+      " Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXmlProps\"" &
+      " Target=\"" & cxRefsProps & "\"/></Relationships>\n"
+    var rel = entries["word/_rels/document.xml.rels"]
+    if ("customXml/" & cxRefsItem) notin rel:
+      rel = rel.replace("</Relationships>",
+        "<Relationship Id=\"rId" & $nextRelId(rel) & "\"" &
+        " Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/customXml\"" &
+        " Target=\"../customXml/" & cxRefsItem & "\"/></Relationships>")
+      entries["word/_rels/document.xml.rels"] = rel
+    # the docProps fallback: base64 of the same payload, chunked under Word's cap
+    var cx = entries.getOrDefault("docProps/custom.xml", "")
+    if cx.len == 0:
+      cx = "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n" &
+           "<Properties xmlns=\"http://schemas.openxmlformats.org/officeDocument/2006/custom-properties\"" &
+           " xmlns:vt=\"http://schemas.openxmlformats.org/officeDocument/2006/docPropsVTypes\"></Properties>\n"
+      if "_rels/.rels" in entries and "docProps/custom.xml" notin entries["_rels/.rels"]:
+        let rr = entries["_rels/.rels"]
+        entries["_rels/.rels"] = rr.replace("</Relationships>",
+          "<Relationship Id=\"rId" & $nextRelId(rr) & "\"" &
+          " Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/custom-properties\"" &
+          " Target=\"docProps/custom.xml\"/></Relationships>")
+      if "/docProps/custom.xml" notin entries["[Content_Types].xml"]:
+        entries["[Content_Types].xml"] = entries["[Content_Types].xml"].replace("</Types>",
+          "<Override PartName=\"/docProps/custom.xml\"" &
+          " ContentType=\"application/vnd.openxmlformats-officedocument.custom-properties+xml\"/></Types>")
+    if "</Properties>" notin cx:
+      let pe = cx.rfind("/>")
+      if pe >= 0: cx = cx[0 ..< pe] & "></Properties>" & cx[pe+2 .. ^1]
+    while true:                                       # drop an earlier embed
+      let n = cx.find("name=\"" & cxRefsProp)
+      if n < 0: break
+      let ps = cx.rfind("<property", 0, n)
+      let pe = cx.find("</property>", n)
+      if ps < 0 or pe < 0: break
+      cx = cx[0 ..< ps] & cx[pe + "</property>".len .. ^1]
+    let b64 = base64.encode(payload)
+    var props = ""
+    var pid = nextPid(cx)
+    let nChunks = max(1, (b64.len + cxPropChunk - 1) div cxPropChunk)
+    for k in 0 ..< nChunks:
+      let name = if k == 0: cxRefsProp else: cxRefsProp & $(k + 1)
+      props.add "<property fmtid=\"" & cxPropFmtId & "\" pid=\"" & $pid & "\" name=\"" &
+        name & "\"><vt:lpwstr>" &
+        b64[k * cxPropChunk ..< min(b64.len, (k + 1) * cxPropChunk)] & "</vt:lpwstr></property>"
+      inc pid
+    props.add "<property fmtid=\"" & cxPropFmtId & "\" pid=\"" & $pid & "\" name=\"" &
+      cxRefsProp & "Len\"><vt:lpwstr>" & $b64.len & "</vt:lpwstr></property>"
+    entries["docProps/custom.xml"] = cx.replace("</Properties>", props & "</Properties>")
+    var ct = entries["[Content_Types].xml"]
+    if ("customXml/" & cxRefsItem) notin ct:
+      ct = ct.replace("</Types>",
+        "<Override PartName=\"/customXml/" & cxRefsItem &
+        "\" ContentType=\"application/xml\"/>" &
+        "<Override PartName=\"/customXml/" & cxRefsProps &
+        "\" ContentType=\"application/vnd.openxmlformats-officedocument.customXmlProperties+xml\"/></Types>")
+    entries.del("[Content_Types].xml")                # first in the archive
+    entries["[Content_Types].xml"] = ct
+    writeFile(docxAbs, createPlainZip(entries))
+    result = true
+  except CatchableError:
+    result = false
+
+proc extractReferenceFiles*(docx: string): seq[RefFile] =
+  ## The reference files embedded in DOCX (customXml part, else the docProps
+  ## fallback); empty when there are none or the fallback was cut.
+  if not fileExists(docx): return
+  var entries: OrderedTable[string, string]
+  try:
+    let reader = openZipArchive(docx)
+    defer: reader.close()
+    for path in reader.walkFiles:
+      if path.startsWith("customXml/") or path == "docProps/custom.xml":
+        entries[path] = reader.extractFile(path)
+  except CatchableError:
+    return
+  for path, content in entries:
+    if path.startsWith("customXml/") and path.count('/') == 1 and "<orgTrackedRefs" in content:
+      return parseRefsPayload(content)
+  let cx = entries.getOrDefault("docProps/custom.xml", "")
+  proc prop(name: string): tuple[found: bool; value: string] =
+    let ni = cx.find("name=\"" & name & "\"")
+    if ni < 0: return
+    let vs = cx.find("<vt:lpwstr>", ni)
+    if vs < 0: return
+    let ve = cx.find("</vt:lpwstr>", vs)
+    if ve < 0: return
+    (true, cx[vs + "<vt:lpwstr>".len ..< ve].strip())
+  var (found, b64) = prop(cxRefsProp)
+  if not found: return
+  var k = 2
+  while true:
+    let (more, chunk) = prop(cxRefsProp & $k)
+    if not more: break
+    b64.add chunk; inc k
+  let (hasLen, lenStr) = prop(cxRefsProp & "Len")
+  if not hasLen or (try: parseInt(lenStr) != b64.len except ValueError: true): return
+  try: result = parseRefsPayload(base64.decode(b64))
+  except CatchableError: discard
+
+proc localizeReferences*(org: string; files: seq[RefFile]; dir: string): string =
+  ## Write the embedded reference files into DIR and point the org's headers
+  ## at them (absolute paths): each #+bibliography: / csl: whose path the
+  ## file was embedded under; a file the org did not name (a sibling .bib)
+  ## gets a #+bibliography: of its own after the other headers.
+  if files.len == 0: return org
+  createDir(dir)
+  var local: seq[tuple[f: RefFile; at: string]]
+  for f in files:
+    let at = dir / f.name
+    try: writeFile(at, f.content)
+    except IOError: continue
+    local.add (f, at)
+  var lines = org.splitLines()
+  var named: seq[string]
+  for i, ln in lines:
+    let t = ln.strip
+    let low = t.toLowerAscii
+    if low.startsWith("#+bibliography:"):
+      let p = t[t.find(':') + 1 .. ^1].strip
+      for l in local:
+        if l.f.kind == "bib" and l.f.path == p:
+          lines[i] = "#+bibliography: " & l.at
+          named.add l.f.name
+    elif low.startsWith("#+pandoc_options:"):
+      let v = t[t.find(':') + 1 .. ^1].strip
+      if v.toLowerAscii.startsWith("csl:"):
+        let p = v[4 .. ^1].strip
+        for l in local:
+          if l.f.kind == "csl" and l.f.path == p:
+            lines[i] = "#+PANDOC_OPTIONS: csl:" & l.at
+            named.add l.f.name
+  var extra: seq[string]
+  for l in local:
+    if l.f.name notin named and l.f.kind == "bib": extra.add "#+bibliography: " & l.at
+  if extra.len > 0:
+    var at = 0
+    while at < lines.len and lines[at].strip.startsWith("#+"): inc at
+    lines.insert(extra, at)
+  lines.join("\n")
+
 proc resolveDoneComments*(docx: string; doneIds: seq[int]): bool =
   ## Mark the given comment ids "Resolved" in Word's reviewing pane: inject a
   ## w14:paraId on each comment's first <w:p> and write word/commentsExtended.xml

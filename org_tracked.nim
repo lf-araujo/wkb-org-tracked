@@ -260,6 +260,16 @@ proc otdExport(app: var App) =
   discard drawRuleRows(docx)                 # interior org table rules -> row borders
   # Embed the canonical org so re-import can recover cite keys / cross-refs / headers.
   let embedded = gEmbedSource and embedOrgSource(docx, app.ed.fullText())
+  # ... and every bibliography (and the CSL) it cites from, so the citations
+  # render and merge on a machine that does not have those files
+  if embedded:
+    var refs = refPathsOf(app.ed.fullText(), srcDir)
+    for b in bibs:
+      if not refs.anyIt(it.resolved == b): refs.add ("bib", "", b)
+    if csl.len > 0:
+      let c = resolveRel(app, csl)
+      if not refs.anyIt(it.resolved == c): refs.add ("csl", "", c)
+    discard embedReferenceFiles(docx, refs)
   if doneIds.len > 0: discard resolveDoneComments(docx, doneIds)
   app.msg = "otd: exported -> " & extractFilename(docx) &
             (if embedded: "  [+org]" else: "") &
