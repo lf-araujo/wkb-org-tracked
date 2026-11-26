@@ -2330,6 +2330,26 @@ proc alignParagraphsEx*(canon, tracked: seq[string]): Alignment =
           joined = true
           break
       if joined: continue
+      # Tier 3: a short paragraph edited heavily near its start (a mangled
+      # word in the first sentence) has neither a long enough shared prefix
+      # nor enough distinctive words. The paragraph AT j is still the same
+      # one when it is of comparable size and either sits between the same
+      # neighbours (the next paragraphs agree on both sides) or shares a
+      # 12-char opening -- else it would be kept as new text beside the
+      # canonical one, the paragraph twice.
+      block tier3:
+        if cfp[i].len == 0 or tfp[j].len == 0: break tier3
+        if tfp[j].len > 2 * cfp[i].len or cfp[i].len > 2 * tfp[j].len: break tier3
+        var common = 0
+        while common < min(cfp[i].len, tfp[j].len) and cfp[i][common] == tfp[j][common]:
+          inc common
+        let nextAgree = i + 1 < canon.len and j + 1 < tracked.len and
+                        fpEq(cfp[i + 1], tfp[j + 1])
+        if common >= 12 or nextAgree:
+          if gAlignDebug: echo "  tier3 positional (common=", common, ")"
+          result.take(i, j, tracked[j]); inc i; inc j
+          joined = true
+      if joined: continue
       # Nothing corresponds: keep the canonical paragraph, and skip a
       # tracked paragraph that matches no canonical paragraph in the window
       # (structural junk -- the unwrapped author block, extracted figure
