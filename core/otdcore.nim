@@ -352,11 +352,69 @@ proc criticToSpans*(md: string; doneIds: var seq[int]): string =
       if md[q] == c and md[q+1] == c and md[q+2] == '}': return q + 2
       inc q
     -1
+  proc commentNote(raw: string; doneIds: var seq[int]): string =
+    ## `[note]{.comment-start ...}' for a comment's raw text (author, [DONE])
+    var note = raw.strip()
+    var cauth = a
+    if note.startsWith("[") and ']' in note:
+      let rb = note.find(']')
+      cauth = note[1 ..< rb]
+      note = note[rb+1 .. ^1].strip()
+    if "[DONE]" in note:
+      doneIds.add cid
+      note = note.replace("[DONE] ", "").replace("[DONE]", "").strip()
+    "[" & orgCiteToPandoc(note) & "]{.comment-start id=\"" & $cid & "\" author=\"" & cauth &
+      "\" date=\"" & d & "\"}"
+  proc tokenEnd(q: int): int =
+    ## the end (index of '}') of the `{++ {-- {~~ {==' token at q, or -1
+    if q + 2 >= md.len or md[q] != '{' or md[q+1] != md[q+2] or md[q+1] notin {'+', '-', '~', '='}:
+      return -1
+    let c = md[q+1]
+    var k = q + 3
+    while k + 2 < md.len:
+      if md[k] == c and md[k+1] == c and md[k+2] == '}': return k + 2
+      inc k
+    -1
+  proc pieceChain(q: int): tuple[cmt, cmtEnd: int] =
+    ## A highlight split around edits (flattenCritic): `{==a==}{++x++}{==b==}
+    ## {>>c<<}' -- highlights and edits with only spaces between, ending in a
+    ## highlight with its comment. The comment's start and end, or (-1, -1).
+    var k = q
+    var pieces = 0
+    while k < md.len:
+      while k < md.len and md[k] in {' ', '\t'}: inc k
+      let e = tokenEnd(k)
+      if e < 0: return (-1, -1)
+      let hl = md[k+1] == '='
+      k = e + 1
+      if hl:
+        inc pieces
+        if startsWithAt(md, k, "{>>"):
+          let ce = md.find("<<}", k + 3)
+          if ce < 0 or pieces < 2: return (-1, -1)
+          return (k, ce + 2)
+    (-1, -1)
+  var chainCmt = -1                              # inside a piece chain: its comment
+  var chainEnd = -1
   while i < md.len:
     # {==range==} optionally followed by {>>comment<<}: anchor the comment to
     # the highlighted range (a real commented span in Word), else keep the text.
     if i + 4 < md.len and md[i] == '{' and md[i+1] == '=' and md[i+2] == '=':
       let he = closeOf('=', '=')                 # index of the highlight's '}'
+      if he >= 0 and chainCmt < 0:
+        let (cs, ce) = pieceChain(i)
+        if cs >= 0:                              # the range opens here, closes at its comment
+          sep(result); result.add commentNote(md[cs+3 ..< ce-2], doneIds)
+          chainCmt = cs; chainEnd = ce
+      if he >= 0 and chainCmt >= 0:
+        result.add orgCiteToPandoc(md[i+3 ..< he-2])
+        if he + 1 == chainCmt:                   # the last piece: close the range
+          result.add "[]{.comment-end id=\"" & $cid & "\"}"
+          inc cid
+          i = chainEnd + 1
+          chainCmt = -1; chainEnd = -1
+        else: i = he + 1
+        continue
       if he >= 0:
         let rng = orgCiteToPandoc(md[i+3 ..< he-2])
         if he + 3 < md.len and md[he+1] == '{' and md[he+2] == '>' and md[he+3] == '>':
@@ -685,9 +743,11 @@ proc flattenCritic*(s: string): string =
   ## Word lets revisions and comment ranges overlap freely; CriticMarkup can't
   ## nest (the stash, the org export and every reader assume flat tokens). So
   ## after the span rewrite, resolve every overlap into adjacent flat tokens:
-  ##   - a highlight `{==..==}' whose range holds other markup loses its
-  ##     highlight -- its comment stays right after the anchored text (a point
-  ##     comment at the range end), the inner markup is kept;
+  ##   - a highlight `{==..==}' whose range holds insertions/deletions is
+  ##     split around them (`{==a==}{++x++}{==b==}{>>c<<}'), which criticToSpans
+  ##     writes back as one Word range; one holding anything else (a comment)
+  ##     loses its highlight -- its comment stays right after the anchored
+  ##     text (a point comment at the range end), the inner markup is kept;
   ##   - a comment inside an insertion/deletion moves to just after it;
   ##   - an insertion/deletion inside another (a coauthor deleting text another
   ##     inserted) splits the outer one around it, each piece keeping its author.
@@ -792,6 +852,14 @@ proc flattenCritic*(s: string): string =
           var t = ""
           for k in n.kids: t.add k.text
           if t.strip.len > 0: outp.add "{==" & t & "==}"
+        elif ctx == nil and n.kids.allIt(it.kind in {kText, kIns, kDel, kSub}):
+          # edits inside a commented range: highlight the text around them,
+          # `{==a ==}{++x++}{== b==}{>>c<<}' -- criticToSpans makes the run one
+          # Word range again (whitespace-only text stays plain, between pieces)
+          for k in n.kids:
+            if k.kind == kText:
+              if k.text.strip.len > 0: outp.add "{==" & k.text & "==}" else: outp.add k.text
+            else: emit(@[k], ctx, deferred)
         else:                                  # overlap: keep the text, drop the highlight
           emit(n.kids, ctx, deferred)
       of kIns, kDel:
@@ -2771,26 +2839,53 @@ proc rebaseOnCanonical*(canon, tracked: string; xrefMap: XrefMap): string =
   # Highlights are only comment anchors, and Word's comment ranges cut across
   # words and citations (`intac{==t[32--34==}{==].==}'). Align on the bare
   # text, then re-wrap each anchor that still sits intact right before its
-  # comment; the rest stay point comments at the same spot.
+  # comment; the rest stay point comments at the same spot. An anchor split
+  # around edits (`{==a==}{++x++}{==b==}{>>c<<}', flattenCritic) leaves a
+  # mark where it starts, carried through the alignment like a comment;
+  # from the mark to its comment is then re-wrapped piece by piece.
+  proc editsOnly(g: string): bool =
+    var k = 0
+    while k < g.len:
+      if g[k] in {' ', '\t'}: inc k; continue
+      var closed = false
+      for (o, c) in [("{++", "++}"), ("{--", "--}"), ("{~~", "~~}")]:
+        if startsWithAt(g, k, o):
+          let e = g.find(c, k + 3)
+          if e < 0: return false
+          k = e + 3; closed = true; break
+      if not closed: return false
+    true
+  proc chainMark(n: int): string = "{>>\x01" & $n & "<<}"
   var anchors: seq[tuple[x, tok: string]]
+  var chains: seq[string]                       # the comment closing each marked chain
   var bare = newStringOfCap(tracked.len)
   block:
-    var pending = ""
+    var pending = ""                            # the last piece's text
+    var pieces = 0
+    var chainAt = -1                            # where the first piece began in bare
+    var gap = ""                                # what came after the last piece
     var i = 0
     while i < tracked.len:
       if startsWithAt(tracked, i, "{=="):
         let e = tracked.find("==}", i + 3)
         if e >= 0 and not hasCriticMarkup(tracked[i + 3 ..< e]):
+          if pieces > 0 and gap.len > 0 and editsOnly(gap): inc pieces
+          else: (pieces = 1; chainAt = bare.len)
           pending = tracked[i + 3 ..< e]
+          gap = ""
           bare.add pending; i = e + 3; continue
       if startsWithAt(tracked, i, "{>>"):
         let e = tracked.find("<<}", i + 3)
         if e >= 0:
           let tok = tracked[i .. e + 2]
-          if pending.len > 0: anchors.add (pending, tok)
-          pending = ""
+          if pieces > 0 and gap.len == 0:
+            anchors.add (pending, tok)
+            if pieces > 1:
+              bare.insert(chainMark(chains.len), chainAt)
+              chains.add tok
+          pending = ""; pieces = 0; gap = ""
           bare.add tok; i = e + 3; continue
-      pending = ""
+      if pieces > 0: gap.add tracked[i]
       bare.add tracked[i]; inc i
   # pandoc splits a word where Word's formatting runs break inside it
   # (`f//or', `e**ntering'): a doubled emphasis marker between two word
@@ -2880,6 +2975,35 @@ proc rebaseOnCanonical*(canon, tracked: string; xrefMap: XrefMap): string =
         result.add fmtOnly(glueBefore(ct, ci, a))     # keep emphasis balanced
       inc a
   result.add glueBefore(ct, ci, n)
+  for n, tok in chains:
+    let m = chainMark(n)
+    let st = result.find(m)
+    if st < 0: continue
+    let p = result.find(tok, st)
+    let seg = if p > st: result[st + m.len ..< p] else: ""
+    if p < 0 or "{==" in seg or "{>>" in seg:
+      result = result[0 ..< st] & result[st + m.len .. ^1]
+      continue
+    var wrapped, run = ""
+    var k = 0
+    while k <= seg.len:
+      var tokEnd = -1
+      if k < seg.len:
+        for (o, c) in [("{++", "++}"), ("{--", "--}"), ("{~~", "~~}")]:
+          if startsWithAt(seg, k, o):
+            let e = seg.find(c, k + 3)
+            if e >= 0: tokEnd = e + 3
+            break
+      if tokEnd > 0 or k == seg.len:
+        wrapped.add(if run.strip.len > 0: "{==" & run & "==}" else: run)
+        run.setLen 0
+        if k == seg.len: break
+        wrapped.add seg[k ..< tokEnd]; k = tokEnd
+      else:
+        run.add seg[k]; inc k
+    result = result[0 ..< st] & wrapped & result[p .. ^1]
+  for n in 0 ..< chains.len:                     # marks the alignment lost track of
+    result = result.replace(chainMark(n), "")
   for (x, tok) in anchors:
     let p = result.find(tok)
     if p > x.len and x.strip.len >= 3 and x.anyIt(it.isAlphaNumeric) and

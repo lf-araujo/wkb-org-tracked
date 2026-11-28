@@ -173,6 +173,35 @@ block accepted_edits:
     markAcceptedEdits("We {++add this++} now.", "We add this now.") ==
       "We add this now."
 
+# -- a comment whose range holds tracked changes keeps its range ---------------
+block commentOverEdits:
+  let flat = flattenCritic("We extend lemm{==a{++,++} and Ben's result{--s--}.==}{>>[Ben] check<<} Next.")
+  check "the highlight splits around the edits, the comment after the last piece",
+    flat == "We extend lemm{==a==}{++,++}{== and Ben's result==}{--s--}{==.==}{>>[Ben] check<<} Next."
+  var done: seq[int]
+  let md = criticToSpans(flat, done)
+  check "export makes it one comment range again",
+    md.count(".comment-start") == 1 and md.count(".comment-end") == 1 and
+    md.find(".comment-start") < md.find("a[,]{.insertion") and
+    md.find("[s]{.deletion") < md.find(".comment-end") and
+    md.find(".comment-end") < md.find(" Next.")
+  check "the comment keeps its author and text",
+    "[check]{.comment-start id=\"0\" author=\"Ben\"" in md
+  check "a lone highlight with its comment is unchanged",
+    criticToSpans("{==a==}{>>n<<} {==b==}{++x++}", done).count(".comment-start") == 1
+  if findExe("pandoc").len > 0:
+    let dir = getTempDir() / "otd-cmt-" & $getCurrentProcessId()
+    createDir(dir)
+    writeFile(dir / "t.md", md)
+    let (o, code) = execCmdEx("pandoc -f markdown -t docx " & quoteShell(dir / "t.md") &
+                              " -o " & quoteShell(dir / "t.docx"))
+    let (back, c2) = execCmdEx("pandoc --track-changes=all -f docx -t markdown --wrap=none " &
+                               quoteShell(dir / "t.docx"))
+    check "through Word and back, the range still covers the edits",
+      code == 0 and c2 == 0 and spansToCritic(back).strip.replace("[" & trackAuthor() & "]", "") ==
+        "We extend lemm{==a==}{++,++}{== and Ben's result==}{--s--}{==.==}{>>[Ben] check<<} Next."
+    removeDir(dir)
+
 if fails > 0:
   echo "test_otd_spans: ", fails, " FAILED"
   quit 1
