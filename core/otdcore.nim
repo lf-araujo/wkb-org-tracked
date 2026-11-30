@@ -2479,6 +2479,14 @@ proc allPositions*(needle, hay: string): seq[int] =
     result.add p
     i = p + needle.len
 
+proc bodyPositions*(needle, hay: string): seq[int] =
+  ## `allPositions`, without those on an org keyword line (#+TITLE:, ...): a
+  ## comment anchored there would be markup inside the document's metadata
+  ## (pandoc refuses it), and the reviewer did not comment on the title.
+  for p in allPositions(needle, hay):
+    let lineStart = (if p == 0: 0 else: hay.rfind('\n', last = p - 1) + 1)
+    if not hay[lineStart .. ^1].startsWith("#+"): result.add p
+
 proc reanchorComments*(merged: var string; tracked: string;
                       num2key: Table[string, string]; xrefMap: XrefMap;
                       nGrafted: var int; unplaced: var seq[tuple[range, cmt: string]]) =
@@ -2505,13 +2513,16 @@ proc reanchorComments*(merged: var string; tracked: string;
     let range = applyCriticMarkup(raw, accept = true).strip
     if range.len == 0: continue
     if merged.contains("{==" & raw & "==}{>>" & cmt & "<<}"): continue  # carried
+    # carried as a point (the alignment kept it, without its range): placing
+    # it again would show it twice
+    if merged.count("{>>" & cmt & "<<}") >= tracked.count("{>>" & cmt & "<<}"): continue
     let backsub = substituteXrefs(substituteCiteKeys(range, num2key), xrefMap)
     var placed = false
     for cand in [range, backsub]:
       if placed: break
       if cand.len >= 4:
         # tier 1: exact, exactly once, not inside an existing annotation
-        let ps = allPositions(cand, merged)
+        let ps = bodyPositions(cand, merged)
         if ps.len == 1 and not insideAnnotation(merged, ps[0]):
           merged = merged[0 ..< ps[0]] & "{==" & cand & "==}{>>" & cmt & "<<}" &
                    merged[ps[0] + cand.len ..^ 1]
@@ -2519,7 +2530,7 @@ proc reanchorComments*(merged: var string; tracked: string;
         # tier 2: case-insensitive, exactly once
         if not placed:
           let low = merged.toLowerAscii
-          let ps2 = allPositions(cand.toLowerAscii, low)
+          let ps2 = bodyPositions(cand.toLowerAscii, low)
           if ps2.len == 1 and not insideAnnotation(merged, ps2[0]):
             merged = merged[0 ..< ps2[0]] & "{==" & cand & "==}{>>" & cmt & "<<}" &
                      merged[ps2[0] + cand.len ..^ 1]
@@ -2530,14 +2541,14 @@ proc reanchorComments*(merged: var string; tracked: string;
             let tlen = max(16, (cand.len.float * frac).int)
             if tlen >= cand.len: continue
             let trunc = cand[0 ..< tlen]
-            let ps3 = allPositions(trunc, merged)
+            let ps3 = bodyPositions(trunc, merged)
             if ps3.len == 1 and not insideAnnotation(merged, ps3[0]):
               merged = merged[0 ..< ps3[0]] & "{==" & trunc & "==}{>>" & cmt & "<<}" &
                        merged[ps3[0] + tlen ..^ 1]
               inc nGrafted; placed = true; break
         # tier 4: ordinal -- Kth tracked occurrence to Kth merged occurrence
         if not placed:
-          let ps4 = allPositions(cand, merged)
+          let ps4 = bodyPositions(cand, merged)
           let k = ordinals.getOrDefault(a, 0)
           if ps4.len in 2..5 and k < ps4.len and not insideAnnotation(merged, ps4[k]):
             merged = merged[0 ..< ps4[k]] & "{==" & cand & "==}{>>" & cmt & "<<}" &
