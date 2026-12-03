@@ -125,6 +125,8 @@ proc authorBlock(app: App): string =
            "#+end_export"
 
 proc otdImport(app: var App) =
+  ## Import the Word file named by #+OTD_DOCX: into this org buffer, its
+  ## tracked changes and comments as CriticMarkup; images go to graphs/.
   let docx = docxOf(app)
   if docx.len == 0: (app.msg = "add a  #+OTD_DOCX: /path.docx  line first"; return)
   if not fileExists(docx): (app.msg = "not found: " & docx; return)
@@ -176,6 +178,9 @@ proc otdImport(app: var App) =
     app.msg = "otd: imported " & extractFilename(docx) & " (tracked changes as CriticMarkup)"
 
 proc otdExport(app: var App) =
+  ## Export this org file to Word (#+OTD_DOCX:, or <name>.docx), its
+  ## CriticMarkup as tracked changes and comments, and the author and
+  ## affiliation headers as an author block. Needs pandoc.
   let docx = docxOf(app)
   if docx.len == 0:
     app.msg = "otd: save the .org first, or add a  #+OTD_DOCX: /path.docx  line"; return
